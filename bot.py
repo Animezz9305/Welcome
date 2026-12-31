@@ -1,45 +1,97 @@
 """Join request aate hi welcome message + channel button bhejne wala Telegram bot."""
-import json, os, time, uuid, urllib.request, urllib.error
+import json, os, time, urllib.request
 from pathlib import Path
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
-CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "")
-# "1" karne par request khud approve hogi. Default: request channel me pending rehti hai.
+ADMIN_ID = os.environ.get("ADMIN_ID", "")
 AUTO_APPROVE = os.environ.get("AUTO_APPROVE", "0") == "1"
-BUTTON_TEXT = "📢 Mera Channel"
 BASE = Path(__file__).parent
-MEDIA = {".jpg": ("sendPhoto", "photo"), ".jpeg": ("sendPhoto", "photo"),
-         ".png": ("sendPhoto", "photo"), ".mp4": ("sendVideo", "video")}
+DATA = Path(os.environ.get("STATE_DIRECTORY") or BASE) / "settings.json"
+waiting = {}  # admin abhi kya bhejne wala hai
+
+HELP = """⚙️ Bot Settings
+/setcaption - welcome message badlo
+/setlink - button ka link badlo
+/setbutton - button ka naam badlo
+/setmedia - photo ya video lagao
+/removemedia - photo/video hatao
+/preview - dekho user ko kya dikhega
+/cancel - rehne do"""
+PROMPTS = {"/setcaption": "Naya caption bhejo.", "/setlink": "Link bhejo (https://t.me/...).",
+           "/setbutton": "Button ka naam bhejo.", "/setmedia": "Photo ya video bhejo."}
 
 
-def api(method, data, file=None):
-    url = f"https://api.telegram.org/bot{TOKEN}/{method}"
-    if file is None:
-        body, ctype = json.dumps(data).encode(), "application/json"
-    else:  # file upload (multipart)
-        field, path = file
-        b = uuid.uuid4().hex
-        parts = []
-        for k, v in data.items():
-            v = v if isinstance(v, str) else json.dumps(v)
-            parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
-        parts.append(f'--{b}\r\nContent-Disposition: form-data; name="{field}"; filename="{path.name}"\r\n'
-                     f'Content-Type: application/octet-stream\r\n\r\n'.encode())
-        parts.append(path.read_bytes() + f"\r\n--{b}--\r\n".encode())
-        body, ctype = b"".join(parts), f"multipart/form-data; boundary={b}"
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": ctype})
+def load():
+    cfg = {"caption": (BASE / "caption.txt").read_text(encoding="utf-8").strip(), "entities": [],
+           "link": os.environ.get("CHANNEL_LINK", ""), "button": "📢 Mera Channel", "media": None}
+    if DATA.exists():
+        cfg.update(json.loads(DATA.read_text(encoding="utf-8")))
+    return cfg
+
+
+def save(cfg):
+    tmp = DATA.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg), encoding="utf-8")
+    tmp.replace(DATA)
+
+
+def api(method, data):
+    req = urllib.request.Request(f"https://api.telegram.org/bot{TOKEN}/{method}",
+                                 data=json.dumps(data).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=90) as r:
         return json.load(r)["result"]
 
 
 def send_welcome(chat_id):
-    text = (BASE / "caption.txt").read_text(encoding="utf-8").strip()
-    markup = {"inline_keyboard": [[{"text": BUTTON_TEXT, "url": CHANNEL_LINK}]]}
-    for path in sorted((BASE / "media").glob("welcome.*")):
-        if path.suffix.lower() in MEDIA:
-            method, field = MEDIA[path.suffix.lower()]
-            return api(method, {"chat_id": chat_id, "caption": text, "reply_markup": markup}, (field, path))
-    return api("sendMessage", {"chat_id": chat_id, "text": text, "reply_markup": markup})
+    cfg = load()
+    data = {"chat_id": chat_id}
+    if cfg["link"]:
+        data["reply_markup"] = {"inline_keyboard": [[{"text": cfg["button"], "url": cfg["link"]}]]}
+    if cfg["media"]:
+        kind, file_id = cfg["media"]
+        data.update({kind: file_id, "caption": cfg["caption"], "caption_entities": cfg["entities"]})
+        return api("sendPhoto" if kind == "photo" else "sendVideo", data)
+    data.update({"text": cfg["caption"], "entities": cfg["entities"]})
+    return api("sendMessage", data)
+
+
+def admin(msg):
+    chat = msg["chat"]["id"]
+    say = lambda t: api("sendMessage", {"chat_id": chat, "text": t})
+    text = msg.get("text", "")
+    cfg = load()
+    if text in PROMPTS:
+        waiting[chat] = text
+        return say(PROMPTS[text])
+    if text.startswith("/"):
+        waiting.pop(chat, None)
+        if text == "/preview":
+            return send_welcome(chat)
+        if text == "/removemedia":
+            cfg["media"] = None
+            save(cfg)
+            return say("Media hata diya.")
+        return say(HELP)
+    step = waiting.get(chat)
+    if step == "/setcaption" and text:
+        limit = 1024 if cfg["media"] else 4096
+        if len(text.encode("utf-16-le")) // 2 > limit:
+            return say(f"Caption bada hai, {limit} characters tak rakho.")
+        cfg.update(caption=text, entities=msg.get("entities", []))
+    elif step == "/setlink" and text.startswith("https://") and " " not in text:
+        cfg["link"] = text
+    elif step == "/setbutton" and text:
+        cfg["button"] = text[:64]
+    elif step == "/setmedia" and ("photo" in msg or "video" in msg):
+        if len(cfg["caption"].encode("utf-16-le")) // 2 > 1024:
+            return say("Pehle caption 1024 characters se chhota karo.")
+        cfg["media"] = (["photo", msg["photo"][-1]["file_id"]] if "photo" in msg
+                        else ["video", msg["video"]["file_id"]])
+    else:
+        return say(PROMPTS.get(step, HELP))
+    save(cfg)
+    waiting.pop(chat)
+    say("✅ Save ho gaya. /preview se dekho.")
 
 
 def handle(update):
@@ -52,13 +104,20 @@ def handle(update):
                 api("approveChatJoinRequest", {"chat_id": req["chat"]["id"], "user_id": req["from"]["id"]})
         return
     msg = update.get("message")
-    if msg and msg["chat"]["type"] == "private" and msg.get("text", "").startswith("/start"):
+    if not msg or msg["chat"]["type"] != "private":
+        return
+    text = msg.get("text", "")
+    if str(msg["from"]["id"]) == ADMIN_ID:
+        admin(msg)
+    elif text == "/id":
+        api("sendMessage", {"chat_id": msg["chat"]["id"], "text": str(msg["from"]["id"])})
+    elif text.startswith("/start"):
         send_welcome(msg["chat"]["id"])
 
 
 def main():
-    if not TOKEN or not CHANNEL_LINK.startswith("https://t.me/"):
-        raise SystemExit("BOT_TOKEN aur CHANNEL_LINK (https://t.me/...) set karo.")
+    if not TOKEN or not ADMIN_ID.isdigit():
+        raise SystemExit("BOT_TOKEN aur ADMIN_ID set karo.")
     offset = 0
     print("Bot chalu hai")
     while True:

@@ -55,11 +55,25 @@ def send_welcome(chat_id):
     return api("sendMessage", data)
 
 
+def set_commands():
+    """Command menu sirf owner ko dikhe, baaki users ko nahi."""
+    api("deleteMyCommands", {})
+    api("deleteMyCommands", {"scope": {"type": "all_private_chats"}})
+    cmds = [{"command": c, "description": d} for c, d in (
+        line.lstrip("/").split(" - ", 1) for line in HELP.splitlines() if line.startswith("/"))]
+    try:
+        api("setMyCommands", {"commands": cmds, "scope": {"type": "chat", "chat_id": int(ADMIN_ID)}})
+    except Exception as e:  # owner ne abhi /start nahi kiya
+        print("Commands abhi set nahi hue:", e)
+
+
 def admin(msg):
     chat = msg["chat"]["id"]
     say = lambda t: api("sendMessage", {"chat_id": chat, "text": t})
     text = msg.get("text", "")
     cfg = load()
+    if text == "/start":
+        set_commands()
     if text in PROMPTS:
         waiting[chat] = text
         return say(PROMPTS[text])
@@ -109,8 +123,6 @@ def handle(update):
     text = msg.get("text", "")
     if str(msg["from"]["id"]) == ADMIN_ID:
         admin(msg)
-    elif text == "/id":
-        api("sendMessage", {"chat_id": msg["chat"]["id"], "text": str(msg["from"]["id"])})
     elif text.startswith("/start"):
         send_welcome(msg["chat"]["id"])
 
@@ -119,6 +131,10 @@ def main():
     if not TOKEN or not ADMIN_ID.isdigit():
         raise SystemExit("BOT_TOKEN aur ADMIN_ID set karo.")
     offset = 0
+    try:
+        set_commands()
+    except Exception as e:
+        print("Commands error:", e)
     print("Bot chalu hai")
     while True:
         try:

@@ -20,7 +20,7 @@ PROMPTS = {
                     "Welcome message likh kar ya paste karke bhejo.\nEmoji aur formatting waise hi rahenge."),
     "/setbuttons": ("🔘 Buttons Set Karo",
                     "Welcome button bhejo, har button nayi line me:\n\nNaam - https://t.me/link #r\n\n"
-                    "🔴 #r   🔵 #b   🟢 #g"),
+                    "🔴 #r   🔵 #b   🟢 #g\n\nButton nahi chahiye to 0 bhejo."),
     "/broadcast": ("📣 Broadcast", "Jo message sab users ko bhejna hai wo bhejo.\nText, photo, video kuch bhi chalega."),
     "/setmedia": ("🖼 Photo / Video", "Welcome ke saath jo photo ya video chahiye, wo bhejo."),
 }
@@ -98,6 +98,11 @@ def api(method, data):
         return json.load(r)["result"]
 
 
+def auto_on(cid="0"):
+    """Channel ki apni setting, nahi to default, nahi to AUTO_APPROVE."""
+    return load(cid).get("auto", AUTO_APPROVE)
+
+
 def units(text):
     return len(text.encode("utf-16-le")) // 2
 
@@ -122,7 +127,7 @@ def bold(text):
 
 def card(title, body):
     """Admin reply ka ek jaisa design."""
-    return f"{bold(title)}\n━━━━━━━━━━━━━━\n{sc(body)}"
+    return f"{bold(title.upper())}\n━━━━━━━━━━━━━━\n{sc(body)}"
 
 
 def url_button(name, link):
@@ -154,7 +159,9 @@ def parse_buttons(text):
 def send_welcome(chat_id, cid="0", cancel_row=False):
     cfg = load(cid)
     data = {"chat_id": chat_id}
-    buttons = cfg.get("buttons") or ([[cfg["button"], cfg["link"]]] if cfg["link"] else [])
+    buttons = cfg.get("buttons")
+    if buttons is None:  # purani single button setting
+        buttons = [[cfg["button"], cfg["link"]]] if cfg["link"] else []
     if buttons:
         row = [url_button(n, u) for n, u in buttons]  # 2 button ek line me
         data["reply_markup"] = {"inline_keyboard": [row[i:i + 2] for i in range(0, len(row), 2)]}
@@ -230,8 +237,11 @@ def show_status(chat):
     cfg = load_all()
     st = cfg.get("stats", {})
     mins = int(time.time() - STARTED) // 60
-    body = (f"🟢 Bot: Online\n⏱ Chalu: {mins // 1440}d {mins // 60 % 24}h {mins % 60}m\n"
-            f"⚙️ Auto approve: {'ON' if AUTO_APPROVE else 'OFF'}\n\n"
+    start = time.time()
+    api("getMe", {})
+    ping = round((time.time() - start) * 1000)
+    body = (f"🏓 Ping: {ping} ms\n⏱ Chalu: {mins // 1440}d {mins // 60 % 24}h {mins % 60}m\n"
+            f"⚙️ Auto approve (default): {'ON' if auto_on() else 'OFF'}\n\n"
             f"👥 Total users: {len(cfg.get('users', []))}\n"
             f"📥 Aaj ki request: {st.get('today', 0) if st.get('day') == today() else 0}\n"
             f"📊 Total request: {st.get('total', 0)}\n✅ Welcome gaya: {st.get('sent', 0)}\n"
@@ -288,10 +298,12 @@ def show_menu(chat, title="⚙️ Control Panel"):
         if style:
             b["style"] = style
         return b
+    on = auto_on(target.get(chat, "0"))
     rows = [[btn("💎 Channels", "/channels", "success")],
             [btn("👁 Preview", "/preview", "primary"), btn("📝 Caption", "/setcaption", "primary")],
             [btn("🔘 Buttons", "/setbuttons", "primary"), btn("🖼 Photo/Video", "/setmedia", "primary")],
             [btn("🗑 Media Hatao", "/removemedia", "primary"), btn("♻️ Default Wapas", "/resetchannel", "primary")],
+            [btn(f"⚡ Auto Approve: {'ON' if on else 'OFF'}", "/autoapprove", "primary")],
             [btn("📣 Broadcast", "/broadcast", "primary"), btn("📊 Status", "/status", "primary")],
             CANCEL_ROW]
     api("sendMessage", {"chat_id": chat, "text": card(title, f"👋 Welcome boss!\n📍 Abhi edit ho raha hai: {name_of(target.get(chat, '0'))}\n\n"
@@ -388,6 +400,9 @@ def admin(msg):
             return show_status(chat)
         if text == "/preview":
             return send_welcome(chat, cid, cancel_row=True)
+        if text == "/autoapprove":
+            save(cid, auto=not auto_on(cid))
+            return show_menu(chat, "✅ Auto Approve " + ("ON" if auto_on(cid) else "OFF"))
         if text == "/removemedia":
             save(cid, media=None)
             return ask(card("🗑 Media Hata Diya", f"📍 {name_of(cid)}\n\nAb sirf text aur button jayenge."))
@@ -413,8 +428,8 @@ def admin(msg):
             return ask(card("⚠️ Caption Bada Hai", f"{limit} characters tak rakho aur dobara bhejo."))
         save(cid, caption=text, entities=msg.get("entities", []))
     elif step == "/setbuttons" and text:
-        buttons = parse_buttons(text)
-        if not buttons:
+        buttons = [] if text.strip() == "0" else parse_buttons(text)
+        if buttons is None:
             return ask(card("⚠️ Format Sahi Nahi", PROMPTS[step][1]))
         save(cid, buttons=buttons)
     elif step == "/setmedia" and ("photo" in msg or "video" in msg):
@@ -444,7 +459,7 @@ def handle(update):
             ok = True
         finally:
             count(ok)
-            if AUTO_APPROVE:
+            if auto_on(str(req["chat"]["id"])):
                 api("approveChatJoinRequest", {"chat_id": req["chat"]["id"], "user_id": req["from"]["id"]})
         return
     msg = update.get("message")

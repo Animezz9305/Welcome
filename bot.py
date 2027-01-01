@@ -11,6 +11,7 @@ waiting = {}  # admin abhi kya bhejne wala hai
 target = {}   # admin abhi kis channel ki setting badal raha hai ("0" = default)
 
 HELP = """⚙️ Bot Settings
+/start - menu kholo
 /channels - channel dekho aur chuno
 /setcaption - welcome message badlo
 /setbuttons - 1 se 4 button lagao
@@ -19,10 +20,14 @@ HELP = """⚙️ Bot Settings
 /preview - dekho user ko kya dikhega
 /resetchannel - channel par default message wapas
 /cancel - rehne do"""
-PROMPTS = {"/setcaption": "Naya caption bhejo.",
-           "/setbuttons": "1 se 4 button bhejo, har button nayi line me:\n\n"
-                          "Naam - https://t.me/link #r\n\n#r = red, #b = blue, #g = green (chaho to chhod do)",
-           "/setmedia": "Photo ya video bhejo."}
+PROMPTS = {
+    "/setcaption": ("📝 Naya Caption",
+                    "Welcome message likh kar ya paste karke bhejo.\nEmoji aur formatting waise hi rahenge."),
+    "/setbuttons": ("🔘 Buttons Set Karo",
+                    "1 se 4 button bhejo, har button nayi line me:\n\nNaam - https://t.me/link #r\n\n"
+                    "🔴 #r   🔵 #b   🟢 #g"),
+    "/setmedia": ("🖼 Photo / Video", "Welcome ke saath jo photo ya video chahiye, wo bhejo."),
+}
 
 
 def load_all():
@@ -76,12 +81,31 @@ def units(text):
 COLORS = {"r": "danger", "b": "primary", "g": "success"}  # red, blue, green
 
 
+SMALL_CAPS = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ")
+
+
+def sc(text):
+    """Small caps font. Link, /command aur #colour waise hi rehte hain."""
+    parts = re.split(r"(https://\S+|/\w+|#[rbgRBG](?!\w))", text)
+    return "".join(p if i % 2 else p.translate(SMALL_CAPS) for i, p in enumerate(parts))
+
+
+def bold(text):
+    return "".join(chr(0x1D5D4 + ord(c) - 65) if "A" <= c <= "Z" else
+                   chr(0x1D5EE + ord(c) - 97) if "a" <= c <= "z" else c for c in text)
+
+
+def card(title, body):
+    """Admin reply ka ek jaisa design."""
+    return f"{bold(title)}\n━━━━━━━━━━━━━━\n{sc(body)}"
+
+
 def url_button(name, link):
     """Naam me #r, #b ya #g ho to button us colour ka banta hai."""
     tag = re.search(r"#([rbg])(?!\w)", name, re.I)
     if tag:
         name = (name[:tag.start()] + name[tag.end():]).strip() or "📢 Mera Channel"
-    button = {"text": name, "url": link}
+    button = {"text": sc(name), "url": link}
     if tag:
         button["style"] = COLORS[tag.group(1).lower()]
     return button
@@ -135,26 +159,29 @@ def name_of(cid):
 
 def show_channels(chat):
     channels = {k: v for k, v in load_all()["channels"].items() if v.get("active")}
-    rows = [[{"text": "⭐ Default (sab channel)", "callback_data": "ch:0"}]]
-    rows += [[{"text": "📢 " + v["title"], "callback_data": "ch:" + k}] for k, v in channels.items()]
-    text = (f"Bot {len(channels)} channel par admin hai. Jiski setting badalni ho use chuno:" if channels else
-            "Abhi koi channel nahi dikh raha. Bot ko channel me admin banao. Agar pehle se admin hai, "
+    rows = [[{"text": sc("⭐ Default (Sab Channel)"), "callback_data": "ch:0"}]]
+    rows += [[{"text": "📢 " + sc(v["title"]), "callback_data": "ch:" + k}] for k, v in channels.items()]
+    body = (f"Bot {len(channels)} channel par admin hai.\nJiski setting badalni ho use chuno 👇" if channels else
+            "Abhi koi channel nahi dikh raha.\nBot ko channel me admin banao. Agar pehle se admin hai, "
             "to use hata kar dobara admin banao.")
+    text = card("📢 Aapke Channels", body)
     api("sendMessage", {"chat_id": chat, "text": text, "reply_markup": {"inline_keyboard": rows}})
 
 
-def show_menu(chat, title="⚙️ Bot Settings"):
+def show_menu(chat, title="⚙️ Control Panel"):
     """Settings ke colour wale buttons."""
     def btn(text, cmd, style=None):
-        b = {"text": text, "callback_data": "cmd:" + cmd}
+        b = {"text": sc(text), "callback_data": "cmd:" + cmd}
         if style:
             b["style"] = style
         return b
-    rows = [[btn("📢 Channels", "/channels", "success"), btn("👁 Preview", "/preview", "success")],
-            [btn("📝 Caption", "/setcaption", "primary"), btn("🔘 Buttons", "/setbuttons", "primary")],
-            [btn("🖼 Photo/Video", "/setmedia"), btn("🗑 Media hatao", "/removemedia")],
-            [btn("♻️ Default wapas", "/resetchannel"), btn("✖️ Cancel", "/cancel", "danger")]]
-    api("sendMessage", {"chat_id": chat, "text": f"{title}\nAbhi badal rahe ho: {name_of(target.get(chat, '0'))}",
+    rows = [[btn("📢 Channels", "/channels", "success")],
+            [btn("👁 Preview", "/preview", "success"), btn("📝 Caption", "/setcaption", "primary")],
+            [btn("🔘 Buttons", "/setbuttons", "primary"), btn("🖼 Photo/Video", "/setmedia", "primary")],
+            [btn("🗑 Media Hatao", "/removemedia"), btn("♻️ Default Wapas", "/resetchannel")],
+            [btn("✖️ Cancel", "/cancel", "danger")]]
+    api("sendMessage", {"chat_id": chat, "text": card(title, f"👋 Welcome boss!\n📍 Abhi edit ho raha hai: {name_of(target.get(chat, '0'))}\n\n"
+                                            "👇 Niche se option chuno"),
                         "reply_markup": {"inline_keyboard": rows}})
 
 
@@ -181,12 +208,13 @@ def bot_status(update):
         return
     active = new["status"] == "administrator"
     add_channel(chat, active)
+    name = chat.get("title", "")
     if not active:
-        text = f"❌ {chat.get('title')} par bot ab admin nahi hai."
+        text = card("❌ Admin Hata Diya", f"📢 {name}\n\nBot ab is channel par admin nahi hai.")
     elif new.get("can_invite_users"):
-        text = f"✅ Bot {chat.get('title')} par admin hai. /channels se iska message set karo."
+        text = card("✅ Channel Jud Gaya", f"📢 {name}\n\nBot admin hai. /channels se iska welcome set karo.")
     else:
-        text = f"⚠️ Bot {chat.get('title')} par admin hai, par 'Invite users' permission OFF hai. Ise ON karo."
+        text = card("⚠️ Permission Chahiye", f"📢 {name}\n\nBot admin hai, par 'Invite users' OFF hai. Ise ON karo.")
     api("sendMessage", {"chat_id": int(ADMIN_ID), "text": text})
 
 
@@ -214,7 +242,8 @@ def admin(msg):
             print("Commands error:", e)
     if text in PROMPTS:
         waiting[chat] = text
-        return say(f"{name_of(cid)}: {PROMPTS[text]}")
+        title, body = PROMPTS[text]
+        return say(card(title, f"📍 {name_of(cid)}\n\n{body}"))
     if text.startswith("/"):
         waiting.pop(chat, None)
         if text == "/channels":
@@ -223,35 +252,35 @@ def admin(msg):
             return send_welcome(chat, cid)
         if text == "/removemedia":
             save(cid, media=None)
-            return say(f"{name_of(cid)}: media hata diya.")
+            return say(card("🗑 Media Hata Diya", f"📍 {name_of(cid)}\n\nAb sirf text aur button jayenge."))
         if text == "/resetchannel":
             if cid == "0":
-                return say("Pehle /channels se channel chuno.")
+                return say(card("📢 Channel Chuno", "Pehle /channels se koi channel select karo."))
             all_cfg = load_all()
             all_cfg["channels"][cid].pop("set", None)
             write(all_cfg)
-            return say(f"{name_of(cid)}: ab default message jayega.")
+            return say(card("♻️ Default Wapas", f"📍 {name_of(cid)}\n\nAb is channel par default message jayega."))
         return show_menu(chat)
     step = waiting.get(chat)
     if step == "/setcaption" and text:
         limit = 1024 if cfg["media"] else 4096
         if units(text) > limit:
-            return say(f"Caption bada hai, {limit} characters tak rakho.")
+            return say(card("⚠️ Caption Bada Hai", f"{limit} characters tak rakho aur dobara bhejo."))
         save(cid, caption=text, entities=msg.get("entities", []))
     elif step == "/setbuttons" and text:
         buttons = parse_buttons(text)
         if not buttons:
-            return say("Format sahi nahi hai.\n\n" + PROMPTS[step])
+            return say(card("⚠️ Format Sahi Nahi", PROMPTS[step][1]))
         save(cid, buttons=buttons)
     elif step == "/setmedia" and ("photo" in msg or "video" in msg):
         if units(cfg["caption"]) > 1024:
-            return say("Pehle caption 1024 characters se chhota karo.")
+            return say(card("⚠️ Caption Bada Hai", "Photo/video ke liye pehle caption 1024 characters se chhota karo."))
         save(cid, media=["photo", msg["photo"][-1]["file_id"]] if "photo" in msg
              else ["video", msg["video"]["file_id"]])
     else:
-        return say(PROMPTS[step]) if step in PROMPTS else show_menu(chat)
+        return say(card(*PROMPTS[step])) if step in PROMPTS else show_menu(chat)
     waiting.pop(chat)
-    say(f"✅ {name_of(cid)} ke liye save ho gaya. /preview se dekho.")
+    say(card("✅ Save Ho Gaya", f"📍 {name_of(cid)}\n\n/preview se dekho user ko kya dikhega."))
 
 
 def handle(update):

@@ -1,5 +1,5 @@
 """Join request aate hi welcome message + channel button bhejne wala Telegram bot."""
-import json, os, time, urllib.request
+import json, os, re, time, urllib.request
 from pathlib import Path
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -13,15 +13,16 @@ target = {}   # admin abhi kis channel ki setting badal raha hai ("0" = default)
 HELP = """⚙️ Bot Settings
 /channels - channel dekho aur chuno
 /setcaption - welcome message badlo
-/setlink - button ka link badlo
-/setbutton - button ka naam badlo
+/setbuttons - 1 se 4 button lagao
 /setmedia - photo ya video lagao
 /removemedia - photo/video hatao
 /preview - dekho user ko kya dikhega
 /resetchannel - channel par default message wapas
 /cancel - rehne do"""
-PROMPTS = {"/setcaption": "Naya caption bhejo.", "/setlink": "Link bhejo (https://t.me/...).",
-           "/setbutton": "Button ka naam bhejo.", "/setmedia": "Photo ya video bhejo."}
+PROMPTS = {"/setcaption": "Naya caption bhejo.",
+           "/setbuttons": "1 se 4 button bhejo, har button nayi line me:\n\n"
+                          "Naam - https://t.me/link #r\n\n#r = red, #b = blue, #g = green (chaho to chhod do)",
+           "/setmedia": "Photo ya video bhejo."}
 
 
 def load_all():
@@ -36,7 +37,10 @@ def load_all():
 
 def load(cid="0"):
     cfg = load_all()
-    return {**cfg, **cfg["channels"].get(cid, {}).get("set", {})}
+    own = cfg["channels"].get(cid, {}).get("set", {})
+    if ("link" in own or "button" in own) and "buttons" not in own:
+        cfg.pop("buttons", None)  # channel ka purana single button default se upar rahe
+    return {**cfg, **own}
 
 
 def save(cid, **values):
@@ -69,11 +73,42 @@ def units(text):
     return len(text.encode("utf-16-le")) // 2
 
 
+COLORS = {"r": "danger", "b": "primary", "g": "success"}  # red, blue, green
+
+
+def url_button(name, link):
+    """Naam me #r, #b ya #g ho to button us colour ka banta hai."""
+    tag = re.search(r"#([rbg])(?!\w)", name, re.I)
+    if tag:
+        name = (name[:tag.start()] + name[tag.end():]).strip() or "📢 Mera Channel"
+    button = {"text": name, "url": link}
+    if tag:
+        button["style"] = COLORS[tag.group(1).lower()]
+    return button
+
+
+def parse_buttons(text):
+    """Har line: Naam - https://link #r  (1 se 4 line). Galat ho to None."""
+    buttons = []
+    for line in filter(None, map(str.strip, text.splitlines())):
+        tag = re.search(r"\s*#[rbg](?!\w)", line, re.I)
+        color = tag.group(0).strip() if tag else ""
+        if tag:
+            line = (line[:tag.start()] + line[tag.end():]).strip()
+        match = re.fullmatch(r"(.+?)\s+[-|]\s+(https://\S+)", line)
+        if not match:
+            return None
+        buttons.append([f"{match[1][:60]} {color}".strip(), match[2]])
+    return buttons if 1 <= len(buttons) <= 4 else None
+
+
 def send_welcome(chat_id, cid="0"):
     cfg = load(cid)
     data = {"chat_id": chat_id}
-    if cfg["link"]:
-        data["reply_markup"] = {"inline_keyboard": [[{"text": cfg["button"], "url": cfg["link"]}]]}
+    buttons = cfg.get("buttons") or ([[cfg["button"], cfg["link"]]] if cfg["link"] else [])
+    if buttons:
+        row = [url_button(n, u) for n, u in buttons]  # 2 button ek line me
+        data["reply_markup"] = {"inline_keyboard": [row[i:i + 2] for i in range(0, len(row), 2)]}
     if cfg["media"] and units(cfg["caption"]) <= 1024:
         kind, file_id = cfg["media"]
         data.update({kind: file_id, "caption": cfg["caption"], "caption_entities": cfg["entities"]})
@@ -108,15 +143,35 @@ def show_channels(chat):
     api("sendMessage", {"chat_id": chat, "text": text, "reply_markup": {"inline_keyboard": rows}})
 
 
+def show_menu(chat, title="⚙️ Bot Settings"):
+    """Settings ke colour wale buttons."""
+    def btn(text, cmd, style=None):
+        b = {"text": text, "callback_data": "cmd:" + cmd}
+        if style:
+            b["style"] = style
+        return b
+    rows = [[btn("📢 Channels", "/channels", "success"), btn("👁 Preview", "/preview", "success")],
+            [btn("📝 Caption", "/setcaption", "primary"), btn("🔘 Buttons", "/setbuttons", "primary")],
+            [btn("🖼 Photo/Video", "/setmedia"), btn("🗑 Media hatao", "/removemedia")],
+            [btn("♻️ Default wapas", "/resetchannel"), btn("✖️ Cancel", "/cancel", "danger")]]
+    api("sendMessage", {"chat_id": chat, "text": f"{title}\nAbhi badal rahe ho: {name_of(target.get(chat, '0'))}",
+                        "reply_markup": {"inline_keyboard": rows}})
+
+
 def pick_channel(query):
     api("answerCallbackQuery", {"callback_query_id": query["id"]})
     uid = query["from"]["id"]
-    cid = query.get("data", "")[3:]
-    if str(uid) != ADMIN_ID or (cid != "0" and cid not in load_all()["channels"]):
+    data = query.get("data", "")
+    if str(uid) != ADMIN_ID:
+        return
+    if data.startswith("cmd:"):
+        return admin({"chat": {"id": uid}, "text": data[4:]})
+    cid = data[3:]
+    if cid != "0" and cid not in load_all()["channels"]:
         return
     target[uid] = cid
     waiting.pop(uid, None)
-    api("sendMessage", {"chat_id": uid, "text": f"✏️ Ab setting badlegi: {name_of(cid)}\n\n{HELP}"})
+    show_menu(uid, "✏️ Channel chun liya")
 
 
 def bot_status(update):
@@ -176,24 +231,25 @@ def admin(msg):
             all_cfg["channels"][cid].pop("set", None)
             write(all_cfg)
             return say(f"{name_of(cid)}: ab default message jayega.")
-        return say(HELP)
+        return show_menu(chat)
     step = waiting.get(chat)
     if step == "/setcaption" and text:
         limit = 1024 if cfg["media"] else 4096
         if units(text) > limit:
             return say(f"Caption bada hai, {limit} characters tak rakho.")
         save(cid, caption=text, entities=msg.get("entities", []))
-    elif step == "/setlink" and text.startswith("https://") and " " not in text:
-        save(cid, link=text)
-    elif step == "/setbutton" and text:
-        save(cid, button=text[:64])
+    elif step == "/setbuttons" and text:
+        buttons = parse_buttons(text)
+        if not buttons:
+            return say("Format sahi nahi hai.\n\n" + PROMPTS[step])
+        save(cid, buttons=buttons)
     elif step == "/setmedia" and ("photo" in msg or "video" in msg):
         if units(cfg["caption"]) > 1024:
             return say("Pehle caption 1024 characters se chhota karo.")
         save(cid, media=["photo", msg["photo"][-1]["file_id"]] if "photo" in msg
              else ["video", msg["video"]["file_id"]])
     else:
-        return say(PROMPTS.get(step, HELP))
+        return say(PROMPTS[step]) if step in PROMPTS else show_menu(chat)
     waiting.pop(chat)
     say(f"✅ {name_of(cid)} ke liye save ho gaya. /preview se dekho.")
 

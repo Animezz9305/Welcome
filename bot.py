@@ -10,21 +10,14 @@ DATA = Path(os.environ.get("STATE_DIRECTORY") or BASE) / "settings.json"
 waiting = {}  # admin abhi kya bhejne wala hai
 target = {}   # admin abhi kis channel ki setting badal raha hai ("0" = default)
 
-HELP = """⚙️ Bot Settings
-/start - menu kholo
-/channels - channel dekho aur chuno
-/setcaption - welcome message badlo
-/setbuttons - 1 se 4 button lagao
-/setmedia - photo ya video lagao
-/removemedia - photo/video hatao
-/preview - dekho user ko kya dikhega
-/resetchannel - channel par default message wapas
-/cancel - rehne do"""
+MENU = [("start", "Control panel kholo"), ("channels", "Channel chuno"),
+        ("preview", "Welcome message dekho"), ("status", "Bot ka status")]
+STARTED = time.time()
 PROMPTS = {
     "/setcaption": ("📝 Naya Caption",
                     "Welcome message likh kar ya paste karke bhejo.\nEmoji aur formatting waise hi rahenge."),
     "/setbuttons": ("🔘 Buttons Set Karo",
-                    "1 se 4 button bhejo, har button nayi line me:\n\nNaam - https://t.me/link #r\n\n"
+                    "Welcome button bhejo, har button nayi line me:\n\nNaam - https://t.me/link #r\n\n"
                     "🔴 #r   🔵 #b   🟢 #g"),
     "/setmedia": ("🖼 Photo / Video", "Welcome ke saath jo photo ya video chahiye, wo bhejo."),
 }
@@ -67,7 +60,19 @@ def add_channel(chat, active=True):
     write(cfg)
 
 
+def bolded(data):
+    """Har text aur caption ko Telegram bold me bhejo."""
+    data = dict(data)
+    for field, key in (("text", "entities"), ("caption", "caption_entities")):
+        text, old = data.get(field), data.get(key) or []
+        if text and "callback_query_id" not in data and not any(e["type"] in ("code", "pre") for e in old):
+            length = len(text.encode("utf-16-le")) // 2
+            data[key] = [{"type": "bold", "offset": 0, "length": length}, *old]
+    return data
+
+
 def api(method, data):
+    data = bolded(data)
     req = urllib.request.Request(f"https://api.telegram.org/bot{TOKEN}/{method}",
                                  data=json.dumps(data).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=90) as r:
@@ -90,14 +95,9 @@ def sc(text):
     return "".join(p if i % 2 else p.translate(SMALL_CAPS) for i, p in enumerate(parts))
 
 
-def bold(text):
-    return "".join(chr(0x1D5D4 + ord(c) - 65) if "A" <= c <= "Z" else
-                   chr(0x1D5EE + ord(c) - 97) if "a" <= c <= "z" else c for c in text)
-
-
 def card(title, body):
     """Admin reply ka ek jaisa design."""
-    return f"{bold(title)}\n━━━━━━━━━━━━━━\n{sc(body)}"
+    return f"{sc(title)}\n━━━━━━━━━━━━━━\n{sc(body)}"
 
 
 def url_button(name, link):
@@ -126,13 +126,15 @@ def parse_buttons(text):
     return buttons if 1 <= len(buttons) <= 4 else None
 
 
-def send_welcome(chat_id, cid="0"):
+def send_welcome(chat_id, cid="0", cancel_row=False):
     cfg = load(cid)
     data = {"chat_id": chat_id}
     buttons = cfg.get("buttons") or ([[cfg["button"], cfg["link"]]] if cfg["link"] else [])
     if buttons:
         row = [url_button(n, u) for n, u in buttons]  # 2 button ek line me
         data["reply_markup"] = {"inline_keyboard": [row[i:i + 2] for i in range(0, len(row), 2)]}
+    if cancel_row:
+        data.setdefault("reply_markup", {"inline_keyboard": []})["inline_keyboard"].append(CANCEL_ROW)
     if cfg["media"] and units(cfg["caption"]) <= 1024:
         kind, file_id = cfg["media"]
         data.update({kind: file_id, "caption": cfg["caption"], "caption_entities": cfg["entities"]})
@@ -145,8 +147,7 @@ def set_commands():
     """Command menu sirf owner ko dikhe, baaki users ko nahi."""
     api("deleteMyCommands", {})
     api("deleteMyCommands", {"scope": {"type": "all_private_chats"}})
-    cmds = [{"command": c, "description": d} for c, d in (
-        line.lstrip("/").split(" - ", 1) for line in HELP.splitlines() if line.startswith("/"))]
+    cmds = [{"command": c, "description": d} for c, d in MENU]
     try:
         api("setMyCommands", {"commands": cmds, "scope": {"type": "chat", "chat_id": int(ADMIN_ID)}})
     except Exception as e:  # owner ne abhi /start nahi kiya
@@ -161,11 +162,57 @@ def show_channels(chat):
     channels = {k: v for k, v in load_all()["channels"].items() if v.get("active")}
     rows = [[{"text": sc("⭐ Default (Sab Channel)"), "callback_data": "ch:0"}]]
     rows += [[{"text": "📢 " + sc(v["title"]), "callback_data": "ch:" + k}] for k, v in channels.items()]
+    rows.append(CANCEL_ROW)
     body = (f"Bot {len(channels)} channel par admin hai.\nJiski setting badalni ho use chuno 👇" if channels else
             "Abhi koi channel nahi dikh raha.\nBot ko channel me admin banao. Agar pehle se admin hai, "
             "to use hata kar dobara admin banao.")
     text = card("📢 Aapke Channels", body)
     api("sendMessage", {"chat_id": chat, "text": text, "reply_markup": {"inline_keyboard": rows}})
+
+
+CANCEL_ROW = [{"text": sc("✖️ Cancel"), "callback_data": "cmd:/cancel", "style": "danger"}]
+
+
+def today():
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + 19800))  # India ka din
+
+
+def count(ok):
+    cfg = load_all()
+    st = cfg.setdefault("stats", {})
+    if st.get("day") != today():
+        st.update(day=today(), today=0)
+    st["today"] += 1
+    st["total"] = st.get("total", 0) + 1
+    key = "sent" if ok else "failed"
+    st[key] = st.get(key, 0) + 1
+    write(cfg)
+
+
+def add_user(uid):
+    cfg = load_all()
+    if uid not in cfg.setdefault("users", []):
+        cfg["users"].append(uid)
+        write(cfg)
+
+
+def cancel(chat):
+    waiting.pop(chat, None)
+    api("sendMessage", {"chat_id": chat, "text": card("✖️ Cancel Ho Gaya", "Menu ke liye /start")})
+
+
+def show_status(chat):
+    cfg = load_all()
+    st = cfg.get("stats", {})
+    mins = int(time.time() - STARTED) // 60
+    body = (f"🟢 Bot: Online\n⏱ Chalu: {mins // 1440}d {mins // 60 % 24}h {mins % 60}m\n"
+            f"⚙️ Auto approve: {'ON' if AUTO_APPROVE else 'OFF'}\n\n"
+            f"👥 Total users: {len(cfg.get('users', []))}\n"
+            f"📥 Aaj ki request: {st.get('today', 0) if st.get('day') == today() else 0}\n"
+            f"📊 Total request: {st.get('total', 0)}\n✅ Welcome gaya: {st.get('sent', 0)}\n"
+            f"❌ Nahi gaya: {st.get('failed', 0)}")
+    api("sendMessage", {"chat_id": chat, "text": card("📊 Bot Status", body),
+                        "reply_markup": {"inline_keyboard": [CANCEL_ROW]}})
 
 
 def show_menu(chat, title="⚙️ Control Panel"):
@@ -179,7 +226,8 @@ def show_menu(chat, title="⚙️ Control Panel"):
             [btn("👁 Preview", "/preview", "success"), btn("📝 Caption", "/setcaption", "primary")],
             [btn("🔘 Buttons", "/setbuttons", "primary"), btn("🖼 Photo/Video", "/setmedia", "primary")],
             [btn("🗑 Media Hatao", "/removemedia"), btn("♻️ Default Wapas", "/resetchannel")],
-            [btn("✖️ Cancel", "/cancel", "danger")]]
+            [btn("📊 Status", "/status", "primary")],
+            CANCEL_ROW]
     api("sendMessage", {"chat_id": chat, "text": card(title, f"👋 Welcome boss!\n📍 Abhi edit ho raha hai: {name_of(target.get(chat, '0'))}\n\n"
                                             "👇 Niche se option chuno"),
                         "reply_markup": {"inline_keyboard": rows}})
@@ -190,6 +238,13 @@ def pick_channel(query):
     uid = query["from"]["id"]
     data = query.get("data", "")
     if str(uid) != ADMIN_ID:
+        return
+    if data in ("cmd:/cancel", "cmd:/close"):  # jis message ka Cancel dabaya, sirf wahi hate
+        waiting.pop(uid, None)
+        try:
+            api("deleteMessage", {"chat_id": uid, "message_id": query["message"]["message_id"]})
+        except Exception as e:  # bahut purana message delete nahi hota
+            print("Delete error:", e)
         return
     if data.startswith("cmd:"):
         return admin({"chat": {"id": uid}, "text": data[4:]})
@@ -232,6 +287,8 @@ def known_channel(chat):
 def admin(msg):
     chat = msg["chat"]["id"]
     say = lambda t: api("sendMessage", {"chat_id": chat, "text": t})
+    ask = lambda t: api("sendMessage", {"chat_id": chat, "text": t,
+                                        "reply_markup": {"inline_keyboard": [CANCEL_ROW]}})
     text = msg.get("text", "")
     cid = target.get(chat, "0")
     cfg = load(cid)
@@ -243,44 +300,48 @@ def admin(msg):
     if text in PROMPTS:
         waiting[chat] = text
         title, body = PROMPTS[text]
-        return say(card(title, f"📍 {name_of(cid)}\n\n{body}"))
+        return ask(card(title, f"📍 {name_of(cid)}\n\n{body}"))
     if text.startswith("/"):
         waiting.pop(chat, None)
         if text == "/channels":
             return show_channels(chat)
+        if text == "/cancel":
+            return cancel(chat)
+        if text == "/status":
+            return show_status(chat)
         if text == "/preview":
-            return send_welcome(chat, cid)
+            return send_welcome(chat, cid, cancel_row=True)
         if text == "/removemedia":
             save(cid, media=None)
-            return say(card("🗑 Media Hata Diya", f"📍 {name_of(cid)}\n\nAb sirf text aur button jayenge."))
+            return ask(card("🗑 Media Hata Diya", f"📍 {name_of(cid)}\n\nAb sirf text aur button jayenge."))
         if text == "/resetchannel":
             if cid == "0":
-                return say(card("📢 Channel Chuno", "Pehle /channels se koi channel select karo."))
+                return ask(card("📢 Channel Chuno", "Pehle /channels se koi channel select karo."))
             all_cfg = load_all()
             all_cfg["channels"][cid].pop("set", None)
             write(all_cfg)
-            return say(card("♻️ Default Wapas", f"📍 {name_of(cid)}\n\nAb is channel par default message jayega."))
+            return ask(card("♻️ Default Wapas", f"📍 {name_of(cid)}\n\nAb is channel par default message jayega."))
         return show_menu(chat)
     step = waiting.get(chat)
     if step == "/setcaption" and text:
         limit = 1024 if cfg["media"] else 4096
         if units(text) > limit:
-            return say(card("⚠️ Caption Bada Hai", f"{limit} characters tak rakho aur dobara bhejo."))
+            return ask(card("⚠️ Caption Bada Hai", f"{limit} characters tak rakho aur dobara bhejo."))
         save(cid, caption=text, entities=msg.get("entities", []))
     elif step == "/setbuttons" and text:
         buttons = parse_buttons(text)
         if not buttons:
-            return say(card("⚠️ Format Sahi Nahi", PROMPTS[step][1]))
+            return ask(card("⚠️ Format Sahi Nahi", PROMPTS[step][1]))
         save(cid, buttons=buttons)
     elif step == "/setmedia" and ("photo" in msg or "video" in msg):
         if units(cfg["caption"]) > 1024:
-            return say(card("⚠️ Caption Bada Hai", "Photo/video ke liye pehle caption 1024 characters se chhota karo."))
+            return ask(card("⚠️ Caption Bada Hai", "Photo/video ke liye pehle caption 1024 characters se chhota karo."))
         save(cid, media=["photo", msg["photo"][-1]["file_id"]] if "photo" in msg
              else ["video", msg["video"]["file_id"]])
     else:
-        return say(card(*PROMPTS[step])) if step in PROMPTS else show_menu(chat)
+        return ask(card(*PROMPTS[step])) if step in PROMPTS else show_menu(chat)
     waiting.pop(chat)
-    say(card("✅ Save Ho Gaya", f"📍 {name_of(cid)}\n\n/preview se dekho user ko kya dikhega."))
+    ask(card("✅ Save Ho Gaya", f"📍 {name_of(cid)}\n\n/preview se dekho user ko kya dikhega."))
 
 
 def handle(update):
@@ -292,9 +353,13 @@ def handle(update):
     if req:
         if not known_channel(req["chat"]):
             return
+        add_user(req["from"]["id"])
+        ok = False
         try:
             send_welcome(req["user_chat_id"], str(req["chat"]["id"]))
+            ok = True
         finally:
+            count(ok)
             if AUTO_APPROVE:
                 api("approveChatJoinRequest", {"chat_id": req["chat"]["id"], "user_id": req["from"]["id"]})
         return
@@ -304,6 +369,7 @@ def handle(update):
     if str(msg["from"]["id"]) == ADMIN_ID:
         admin(msg)
     elif msg.get("text", "").startswith("/start"):
+        add_user(msg["from"]["id"])
         send_welcome(msg["chat"]["id"])
 
 
@@ -316,6 +382,11 @@ def main():
     except Exception as e:
         print("Commands error:", e)
     print("Bot chalu hai")
+    try:
+        api("sendMessage", {"chat_id": int(ADMIN_ID),
+                            "text": card("🔄 Bot Restart Ho Gaya", "🟢 Bot ab chalu hai.\nMenu ke liye /start")})
+    except Exception as e:  # owner ne abhi /start nahi kiya
+        print("Restart message error:", e)
     while True:
         try:
             updates = api("getUpdates", {"offset": offset, "timeout": 50,

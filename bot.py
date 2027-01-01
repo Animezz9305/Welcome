@@ -1,5 +1,5 @@
 """Join request aate hi welcome message + channel button bhejne wala Telegram bot."""
-import json, os, re, time, urllib.request
+import json, os, re, threading, time, urllib.request
 from pathlib import Path
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -11,14 +11,17 @@ waiting = {}  # admin abhi kya bhejne wala hai
 target = {}   # admin abhi kis channel ki setting badal raha hai ("0" = default)
 
 MENU = [("start", "Control panel kholo"), ("channels", "Channel chuno"),
-        ("preview", "Welcome message dekho"), ("status", "Bot ka status")]
+        ("preview", "Welcome message dekho"), ("broadcast", "Sab users ko message bhejo"), ("status", "Bot ka status")]
 STARTED = time.time()
+pending = {}  # broadcast ka message jo confirm hona hai
+running = threading.Lock()  # ek time par ek hi broadcast
 PROMPTS = {
     "/setcaption": ("📝 Naya Caption",
                     "Welcome message likh kar ya paste karke bhejo.\nEmoji aur formatting waise hi rahenge."),
     "/setbuttons": ("🔘 Buttons Set Karo",
                     "Welcome button bhejo, har button nayi line me:\n\nNaam - https://t.me/link #r\n\n"
                     "🔴 #r   🔵 #b   🟢 #g"),
+    "/broadcast": ("📣 Broadcast", "Jo message sab users ko bhejna hai wo bhejo.\nText, photo, video kuch bhi chalega."),
     "/setmedia": ("🖼 Photo / Video", "Welcome ke saath jo photo ya video chahiye, wo bhejo."),
 }
 
@@ -60,6 +63,22 @@ def add_channel(chat, active=True):
     write(cfg)
 
 
+SEP = "\n━━━━━━━━━━━━━━\n"  # card() me heading aur body ke beech
+
+
+def quoted(data):
+    """Heading normal, uske niche ka hissa quote box me."""
+    if SEP not in data.get("text", ""):
+        return data
+    title, body = data["text"].split(SEP, 1)
+    units16 = lambda t: len(t.encode("utf-16-le")) // 2
+    inside = body
+    if len([l for l in body.split("\n") if l.strip()]) == 3:  # 3 line: 2 quote me, aakhri normal
+        inside = body.rstrip().rsplit("\n", 1)[0].rstrip()
+    quote = {"type": "blockquote", "offset": units16(title) + 1, "length": units16(inside)}
+    return {**data, "text": f"{title}\n{body}", "entities": [*data.get("entities", []), quote]}
+
+
 def bolded(data):
     """Har text aur caption ko Telegram bold me bhejo."""
     data = dict(data)
@@ -72,7 +91,7 @@ def bolded(data):
 
 
 def api(method, data):
-    data = bolded(data)
+    data = bolded(quoted(data))
     req = urllib.request.Request(f"https://api.telegram.org/bot{TOKEN}/{method}",
                                  data=json.dumps(data).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=90) as r:
@@ -95,9 +114,15 @@ def sc(text):
     return "".join(p if i % 2 else p.translate(SMALL_CAPS) for i, p in enumerate(parts))
 
 
+def bold(text):
+    """Heading ke liye bold font."""
+    return "".join(chr(0x1D5D4 + ord(c) - 65) if "A" <= c <= "Z" else
+                   chr(0x1D5EE + ord(c) - 97) if "a" <= c <= "z" else c for c in text)
+
+
 def card(title, body):
     """Admin reply ka ek jaisa design."""
-    return f"{sc(title)}\n━━━━━━━━━━━━━━\n{sc(body)}"
+    return f"{bold(title)}\n━━━━━━━━━━━━━━\n{sc(body)}"
 
 
 def url_button(name, link):
@@ -215,6 +240,47 @@ def show_status(chat):
                         "reply_markup": {"inline_keyboard": [CANCEL_ROW]}})
 
 
+def reason(error):
+    """Telegram ne message kyon nahi liya."""
+    try:
+        info = json.load(error)
+    except Exception:
+        info = {}
+    return info.get("description", str(error)).lower(), info.get("parameters", {}).get("retry_after")
+
+
+def broadcast(chat, message_id, users):
+    result = {"sent": 0, "blocked": 0, "deleted": 0, "nostart": 0, "failed": 0}
+    try:
+        for uid in users:
+            key = "failed"
+            for _ in range(3):
+                try:
+                    api("copyMessage", {"chat_id": uid, "from_chat_id": chat, "message_id": message_id})
+                    key = "sent"
+                except Exception as e:
+                    why, wait = reason(e)
+                    if wait:  # Telegram ne rukne ko kaha
+                        time.sleep(wait)
+                        continue
+                    if "blocked" in why:
+                        key = "blocked"
+                    elif "deactivated" in why:
+                        key = "deleted"
+                    elif "initiate" in why or "chat not found" in why:
+                        key = "nostart"
+                break
+            result[key] += 1
+            time.sleep(0.05)
+        api("sendMessage", {"chat_id": chat, "reply_markup": {"inline_keyboard": [CANCEL_ROW]}, "text": card(
+            "✅ Broadcast Poora Hua",
+            f"👥 Total users: {len(users)}\n✅ Message gaya: {result['sent']}\n"
+            f"🚫 Bot ko block kiya: {result['blocked']}\n🗑 Account delete: {result['deleted']}\n"
+            f"💤 Bot start nahi kiya: {result['nostart']}\n❌ Dusri wajah se fail: {result['failed']}")})
+    finally:
+        running.release()
+
+
 def show_menu(chat, title="⚙️ Control Panel"):
     """Settings ke colour wale buttons."""
     def btn(text, cmd, style=None):
@@ -222,11 +288,11 @@ def show_menu(chat, title="⚙️ Control Panel"):
         if style:
             b["style"] = style
         return b
-    rows = [[btn("📢 Channels", "/channels", "success")],
-            [btn("👁 Preview", "/preview", "success"), btn("📝 Caption", "/setcaption", "primary")],
+    rows = [[btn("💎 Channels", "/channels", "success")],
+            [btn("👁 Preview", "/preview", "primary"), btn("📝 Caption", "/setcaption", "primary")],
             [btn("🔘 Buttons", "/setbuttons", "primary"), btn("🖼 Photo/Video", "/setmedia", "primary")],
-            [btn("🗑 Media Hatao", "/removemedia"), btn("♻️ Default Wapas", "/resetchannel")],
-            [btn("📊 Status", "/status", "primary")],
+            [btn("🗑 Media Hatao", "/removemedia", "primary"), btn("♻️ Default Wapas", "/resetchannel", "primary")],
+            [btn("📣 Broadcast", "/broadcast", "primary"), btn("📊 Status", "/status", "primary")],
             CANCEL_ROW]
     api("sendMessage", {"chat_id": chat, "text": card(title, f"👋 Welcome boss!\n📍 Abhi edit ho raha hai: {name_of(target.get(chat, '0'))}\n\n"
                                             "👇 Niche se option chuno"),
@@ -241,6 +307,7 @@ def pick_channel(query):
         return
     if data in ("cmd:/cancel", "cmd:/close"):  # jis message ka Cancel dabaya, sirf wahi hate
         waiting.pop(uid, None)
+        pending.pop(uid, None)
         try:
             api("deleteMessage", {"chat_id": uid, "message_id": query["message"]["message_id"]})
         except Exception as e:  # bahut purana message delete nahi hota
@@ -297,12 +364,22 @@ def admin(msg):
             set_commands()
         except Exception as e:  # menu fail ho to bhi jawab jaye
             print("Commands error:", e)
+    if text == "bc_send":
+        if chat not in pending:
+            return say(card("⚠️ Kuch Nahi Hai", "Dobara /broadcast dabao."))
+        if not running.acquire(blocking=False):
+            return say(card("⏳ Ruko", "Pichhla broadcast abhi chal raha hai."))
+        users = [u for u in load_all().get("users", []) if str(u) != ADMIN_ID]
+        say(card("📤 Broadcast Shuru", f"{len(users)} users ko bhej raha hoon. Poora hone par report aayegi."))
+        threading.Thread(target=broadcast, args=(chat, pending.pop(chat), users), daemon=True).start()
+        return
     if text in PROMPTS:
         waiting[chat] = text
         title, body = PROMPTS[text]
         return ask(card(title, f"📍 {name_of(cid)}\n\n{body}"))
     if text.startswith("/"):
         waiting.pop(chat, None)
+        pending.pop(chat, None)
         if text == "/channels":
             return show_channels(chat)
         if text == "/cancel":
@@ -323,6 +400,13 @@ def admin(msg):
             return ask(card("♻️ Default Wapas", f"📍 {name_of(cid)}\n\nAb is channel par default message jayega."))
         return show_menu(chat)
     step = waiting.get(chat)
+    if step == "/broadcast":
+        waiting.pop(chat)
+        pending[chat] = msg["message_id"]
+        total = len([u for u in load_all().get("users", []) if str(u) != ADMIN_ID])
+        send = {"text": sc("✅ Haan, Bhejo"), "callback_data": "cmd:bc_send", "style": "success"}
+        return api("sendMessage", {"chat_id": chat, "text": card("📣 Confirm Karo", f"{total} users ko bhejna hai?"),
+                                   "reply_markup": {"inline_keyboard": [[send], CANCEL_ROW]}})
     if step == "/setcaption" and text:
         limit = 1024 if cfg["media"] else 4096
         if units(text) > limit:
@@ -383,8 +467,10 @@ def main():
         print("Commands error:", e)
     print("Bot chalu hai")
     try:
-        api("sendMessage", {"chat_id": int(ADMIN_ID),
-                            "text": card("🔄 Bot Restart Ho Gaya", "🟢 Bot ab chalu hai.\nMenu ke liye /start")})
+        text = sc("🤖 Bot Restarted ♻️")
+        api("sendMessage", {"chat_id": int(ADMIN_ID), "text": text,  # quote box me dikhega
+                            "entities": [{"type": "blockquote", "offset": 0,
+                                          "length": len(text.encode("utf-16-le")) // 2}]})
     except Exception as e:  # owner ne abhi /start nahi kiya
         print("Restart message error:", e)
     while True:

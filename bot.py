@@ -22,6 +22,8 @@ PROMPTS = {
                     "Welcome button bhejo, har button nayi line me:\n\nNaam - https://t.me/link #r\n\n"
                     "🔴 #r   🔵 #b   🟢 #g\n\nButton nahi chahiye to 0 bhejo."),
     "/broadcast": ("📣 Broadcast", "Jo message sab users ko bhejna hai wo bhejo.\nText, photo, video kuch bhi chalega."),
+    "/autodelete": ("⏱ Auto Delete",
+                    "Broadcast kitne minute baad delete ho? Number bhejo, jaise 60\nBand karne ke liye 0"),
     "/setmedia": ("🖼 Photo / Video", "Welcome ke saath jo photo ya video chahiye, wo bhejo."),
 }
 
@@ -233,6 +235,46 @@ def cancel(chat):
     api("sendMessage", {"chat_id": chat, "text": card("✖️ Cancel Ho Gaya", "Menu ke liye /start")})
 
 
+def save_delete_job(chat, minutes, items):
+    """Har broadcast ki alag file, restart ke baad bhi delete hoga."""
+    job = DATA.parent / f"autodelete-{time.time_ns()}.json"
+    tmp = job.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"chat": chat, "at": time.time() + minutes * 60, "items": items}), encoding="utf-8")
+    tmp.replace(job)
+
+
+def delete_due():
+    for job in DATA.parent.glob("autodelete-*.json"):
+        data = json.loads(job.read_text(encoding="utf-8"))
+        if time.time() < data["at"]:
+            continue
+        done = 0
+        for uid, message_id in data["items"]:
+            for _ in range(3):
+                try:
+                    api("deleteMessage", {"chat_id": uid, "message_id": message_id})
+                    done += 1
+                except Exception as e:
+                    wait = reason(e)[1]
+                    if wait:
+                        time.sleep(wait)
+                        continue
+                break
+            time.sleep(0.05)
+        job.unlink()
+        api("sendMessage", {"chat_id": data["chat"], "text": card(
+            "🗑 Broadcast Delete Hua", f"✅ Delete: {done}\n❌ Nahi hua: {len(data['items']) - done}")})
+
+
+def cleaner():
+    while True:
+        try:
+            delete_due()
+        except Exception as e:
+            print("Auto delete error:", e)
+        time.sleep(10)
+
+
 def show_status(chat):
     cfg = load_all()
     st = cfg.get("stats", {})
@@ -259,14 +301,16 @@ def reason(error):
     return info.get("description", str(error)).lower(), info.get("parameters", {}).get("retry_after")
 
 
-def broadcast(chat, message_id, users):
+def broadcast(chat, message_id, users, minutes=0):
     result = {"sent": 0, "blocked": 0, "deleted": 0, "nostart": 0, "failed": 0}
+    items = []
     try:
         for uid in users:
             key = "failed"
             for _ in range(3):
                 try:
-                    api("copyMessage", {"chat_id": uid, "from_chat_id": chat, "message_id": message_id})
+                    copy = api("copyMessage", {"chat_id": uid, "from_chat_id": chat, "message_id": message_id})
+                    items.append([uid, copy.get("message_id")])
                     key = "sent"
                 except Exception as e:
                     why, wait = reason(e)
@@ -282,6 +326,8 @@ def broadcast(chat, message_id, users):
                 break
             result[key] += 1
             time.sleep(0.05)
+        if minutes and items:
+            save_delete_job(chat, minutes, items)
         api("sendMessage", {"chat_id": chat, "reply_markup": {"inline_keyboard": [CANCEL_ROW]}, "text": card(
             "✅ Broadcast Poora Hua",
             f"👥 Total users: {len(users)}\n✅ Message gaya: {result['sent']}\n"
@@ -289,6 +335,17 @@ def broadcast(chat, message_id, users):
             f"💤 Bot start nahi kiya: {result['nostart']}\n❌ Dusri wajah se fail: {result['failed']}")})
     finally:
         running.release()
+
+
+def confirm_broadcast(chat):
+    cfg = load_all()
+    total = len([u for u in cfg.get("users", []) if str(u) != ADMIN_ID])
+    minutes = cfg.get("autodelete", 0)
+    timer = f"{minutes} minute" if minutes else "OFF"
+    send = {"text": sc("✅ Haan, Bhejo"), "callback_data": "cmd:bc_send", "style": "success"}
+    set_time = {"text": sc(f"⏱ Delete Time: {timer}"), "callback_data": "cmd:bc_time", "style": "primary"}
+    api("sendMessage", {"chat_id": chat, "text": card("📣 Confirm Karo", f"{total} users ko bhejna hai?"),
+                        "reply_markup": {"inline_keyboard": [[send], [set_time], CANCEL_ROW]}})
 
 
 def show_menu(chat, title="⚙️ Control Panel"):
@@ -304,6 +361,8 @@ def show_menu(chat, title="⚙️ Control Panel"):
             [btn("🔘 Buttons", "/setbuttons", "primary"), btn("🖼 Photo/Video", "/setmedia", "primary")],
             [btn("🗑 Media Hatao", "/removemedia", "primary"), btn("♻️ Default Wapas", "/resetchannel", "primary")],
             [btn(f"⚡ Auto Approve: {'ON' if on else 'OFF'}", "/autoapprove", "primary")],
+            [btn(f"⏱ Auto Delete: {str(load_all().get('autodelete', 0)) + ' min' if load_all().get('autodelete') else 'OFF'}",
+                 "/autodelete", "primary")],
             [btn("📣 Broadcast", "/broadcast", "primary"), btn("📊 Status", "/status", "primary")],
             CANCEL_ROW]
     api("sendMessage", {"chat_id": chat, "text": card(title, f"👋 Welcome boss!\n📍 Abhi edit ho raha hai: {name_of(target.get(chat, '0'))}\n\n"
@@ -319,7 +378,6 @@ def pick_channel(query):
         return
     if data in ("cmd:/cancel", "cmd:/close"):  # jis message ka Cancel dabaya, sirf wahi hate
         waiting.pop(uid, None)
-        pending.pop(uid, None)
         try:
             api("deleteMessage", {"chat_id": uid, "message_id": query["message"]["message_id"]})
         except Exception as e:  # bahut purana message delete nahi hota
@@ -383,12 +441,18 @@ def admin(msg):
             return say(card("⏳ Ruko", "Pichhla broadcast abhi chal raha hai."))
         users = [u for u in load_all().get("users", []) if str(u) != ADMIN_ID]
         say(card("📤 Broadcast Shuru", f"{len(users)} users ko bhej raha hoon. Poora hone par report aayegi."))
-        threading.Thread(target=broadcast, args=(chat, pending.pop(chat), users), daemon=True).start()
+        threading.Thread(target=broadcast, args=(chat, pending.pop(chat), users, load_all().get("autodelete", 0)), daemon=True).start()
         return
+    if text == "bc_time":
+        waiting[chat] = "/autodelete"
+        title, body = PROMPTS["/autodelete"]
+        return ask(card(title, body))
     if text in PROMPTS:
         waiting[chat] = text
         title, body = PROMPTS[text]
-        return ask(card(title, f"📍 {name_of(cid)}\n\n{body}"))
+        if text not in ("/broadcast", "/autodelete"):
+            body = f"📍 {name_of(cid)}\n\n{body}"
+        return ask(card(title, body))
     if text.startswith("/"):
         waiting.pop(chat, None)
         pending.pop(chat, None)
@@ -418,10 +482,7 @@ def admin(msg):
     if step == "/broadcast":
         waiting.pop(chat)
         pending[chat] = msg["message_id"]
-        total = len([u for u in load_all().get("users", []) if str(u) != ADMIN_ID])
-        send = {"text": sc("✅ Haan, Bhejo"), "callback_data": "cmd:bc_send", "style": "success"}
-        return api("sendMessage", {"chat_id": chat, "text": card("📣 Confirm Karo", f"{total} users ko bhejna hai?"),
-                                   "reply_markup": {"inline_keyboard": [[send], CANCEL_ROW]}})
+        return confirm_broadcast(chat)
     if step == "/setcaption" and text:
         limit = 1024 if cfg["media"] else 4096
         if units(text) > limit:
@@ -432,6 +493,16 @@ def admin(msg):
         if buttons is None:
             return ask(card("⚠️ Format Sahi Nahi", PROMPTS[step][1]))
         save(cid, buttons=buttons)
+    elif step == "/autodelete" and text.strip().isdigit() and int(text) <= 2800:
+        minutes = int(text)
+        cfg = load_all()
+        cfg["autodelete"] = minutes
+        write(cfg)
+        waiting.pop(chat)
+        if chat in pending:  # broadcast confirm wapas dikhao
+            return confirm_broadcast(chat)
+        return ask(card("✅ Save Ho Gaya", f"Agla broadcast {minutes} minute baad delete hoga." if minutes
+                        else "Auto delete band hai."))
     elif step == "/setmedia" and ("photo" in msg or "video" in msg):
         if units(cfg["caption"]) > 1024:
             return ask(card("⚠️ Caption Bada Hai", "Photo/video ke liye pehle caption 1024 characters se chhota karo."))
@@ -488,6 +559,7 @@ def main():
                                           "length": len(text.encode("utf-16-le")) // 2}]})
     except Exception as e:  # owner ne abhi /start nahi kiya
         print("Restart message error:", e)
+    threading.Thread(target=cleaner, daemon=True).start()
     while True:
         try:
             updates = api("getUpdates", {"offset": offset, "timeout": 50,

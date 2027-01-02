@@ -12,6 +12,7 @@ target = {}   # admin abhi kis channel ki setting badal raha hai ("0" = default)
 
 MENU = [("start", "Control panel kholo"), ("channels", "Channel chuno"),
         ("preview", "Welcome message dekho"), ("broadcast", "Sab users ko message bhejo"), ("status", "Bot ka status")]
+OWNER_MENU = [("addadmin", "Naya admin jodo"), ("removeadmin", "Admin hatao")]
 STARTED = time.time()
 pending = {}  # broadcast ka message jo confirm hona hai
 running = threading.Lock()  # ek time par ek hi broadcast
@@ -24,6 +25,7 @@ PROMPTS = {
     "/broadcast": ("📣 Broadcast", "Jo message sab users ko bhejna hai wo bhejo.\nText, photo, video kuch bhi chalega."),
     "/autodelete": ("⏱ Auto Delete",
                     "Broadcast kitne minute baad delete ho? Number bhejo, jaise 60\nBand karne ke liye 0"),
+    "/addadmin": ("👤 Naya Admin", "Naye admin ki Telegram ID (number) bhejo.\nWo @userinfobot se apni ID le sakta hai."),
     "/setmedia": ("🖼 Photo / Video", "Welcome ke saath jo photo ya video chahiye, wo bhejo."),
 }
 
@@ -178,14 +180,55 @@ def send_welcome(chat_id, cid="0", cancel_row=False):
 
 
 def set_commands():
-    """Command menu sirf owner ko dikhe, baaki users ko nahi."""
+    """Command menu sirf owner aur admins ko dikhe, baaki users ko nahi."""
     api("deleteMyCommands", {})
     api("deleteMyCommands", {"scope": {"type": "all_private_chats"}})
-    cmds = [{"command": c, "description": d} for c, d in MENU]
+    for uid in [int(ADMIN_ID), *load_all().get("admins", [])]:
+        menu = MENU + OWNER_MENU if str(uid) == ADMIN_ID else MENU
+        try:
+            api("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in menu],
+                                  "scope": {"type": "chat", "chat_id": uid}})
+        except Exception as e:  # is admin ne abhi /start nahi kiya
+            print("Commands abhi set nahi hue:", uid, e)
+
+
+def is_admin(uid):
+    return str(uid) == ADMIN_ID or uid in load_all().get("admins", [])
+
+
+def show_admins(chat):
+    admins = load_all().get("admins", [])
+    if not admins:
+        return api("sendMessage", {"chat_id": chat, "text": card("👤 Admin Nahi Hai", "/addadmin se naya admin jodo."),
+                                   "reply_markup": {"inline_keyboard": [CANCEL_ROW]}})
+    rows = [[{"text": f"🗑 {uid}", "callback_data": f"rm:{uid}", "style": "primary"}] for uid in admins]
+    api("sendMessage", {"chat_id": chat, "text": card("👥 Admin Hatao", "Jise hatana hai uski ID dabao."),
+                        "reply_markup": {"inline_keyboard": rows + [CANCEL_ROW]}})
+
+
+def admin_list(chat):
+    lines = [f"👑 Owner: {ADMIN_ID}"]
+    for uid in load_all().get("admins", []):
+        try:
+            name = api("getChat", {"chat_id": uid}).get("first_name", "")
+        except Exception:  # is admin ne abhi /start nahi kiya
+            name = "(bot start nahi kiya)"
+        lines.append(f"👤 {uid} {name}".rstrip())
+    api("sendMessage", {"chat_id": chat, "text": card("📋 Admin List", "\n".join(lines)),
+                        "reply_markup": {"inline_keyboard": [CANCEL_ROW]}})
+
+
+def remove_admin(uid):
+    cfg = load_all()
+    if uid in cfg.get("admins", []):
+        cfg["admins"].remove(uid)
+        write(cfg)
+    waiting.pop(uid, None)
+    pending.pop(uid, None)
     try:
-        api("setMyCommands", {"commands": cmds, "scope": {"type": "chat", "chat_id": int(ADMIN_ID)}})
-    except Exception as e:  # owner ne abhi /start nahi kiya
-        print("Commands abhi set nahi hue:", e)
+        api("deleteMyCommands", {"scope": {"type": "chat", "chat_id": uid}})
+    except Exception as e:
+        print("Commands error:", e)
 
 
 def name_of(cid):
@@ -374,8 +417,13 @@ def pick_channel(query):
     api("answerCallbackQuery", {"callback_query_id": query["id"]})
     uid = query["from"]["id"]
     data = query.get("data", "")
-    if str(uid) != ADMIN_ID:
+    if not is_admin(uid):
         return
+    if data.startswith("rm:"):
+        if str(uid) != ADMIN_ID:
+            return
+        remove_admin(int(data[3:]))
+        return show_admins(uid)
     if data in ("cmd:/cancel", "cmd:/close"):  # jis message ka Cancel dabaya, sirf wahi hate
         waiting.pop(uid, None)
         try:
@@ -447,10 +495,18 @@ def admin(msg):
         waiting[chat] = "/autodelete"
         title, body = PROMPTS["/autodelete"]
         return ask(card(title, body))
+    if text in ("/addadmin", "/removeadmin", "/adminlist") and str(chat) != ADMIN_ID:
+        return show_menu(chat)
+    if text == "/adminlist":  # menu me jaan-boojh kar nahi hai
+        waiting.pop(chat, None)
+        return admin_list(chat)
+    if text == "/removeadmin":
+        waiting.pop(chat, None)
+        return show_admins(chat)
     if text in PROMPTS:
         waiting[chat] = text
         title, body = PROMPTS[text]
-        if text not in ("/broadcast", "/autodelete"):
+        if text not in ("/broadcast", "/autodelete", "/addadmin"):
             body = f"📍 {name_of(cid)}\n\n{body}"
         return ask(card(title, body))
     if text.startswith("/"):
@@ -505,6 +561,14 @@ def admin(msg):
             return confirm_broadcast(chat)
         return ask(card("✅ Save Ho Gaya", f"Agla broadcast {minutes} minute baad delete hoga." if minutes
                         else "Auto delete band hai."))
+    elif step == "/addadmin" and text.strip().isdigit() and str(int(text)) != ADMIN_ID:
+        cfg = load_all()
+        if int(text) not in cfg.setdefault("admins", []):
+            cfg["admins"].append(int(text))
+            write(cfg)
+        waiting.pop(chat)
+        set_commands()
+        return ask(card("✅ Admin Jud Gaya", f"🆔 {int(text)}\n\nUse bot me /start bhejne ko bolo."))
     elif step == "/setmedia" and ("photo" in msg or "video" in msg):
         if units(cfg["caption"]) > 1024:
             return ask(card("⚠️ Caption Bada Hai", "Photo/video ke liye pehle caption 1024 characters se chhota karo."))
@@ -538,7 +602,7 @@ def handle(update):
     msg = update.get("message")
     if not msg or msg["chat"]["type"] != "private":
         return
-    if str(msg["from"]["id"]) == ADMIN_ID:
+    if is_admin(msg["from"]["id"]):
         admin(msg)
     elif msg.get("text", "").startswith("/start"):
         add_user(msg["from"]["id"])

@@ -100,9 +100,9 @@ def api(method, data):
         return json.load(r)["result"]
 
 
-def auto_on(cid="0"):
-    """Channel ki apni setting, nahi to default, nahi to AUTO_APPROVE."""
-    return load(cid).get("auto", AUTO_APPROVE)
+def auto_on(cid):
+    """Sirf channel ki apni setting. Button na dabaya ho to AUTO_APPROVE (default OFF)."""
+    return load_all()["channels"].get(cid, {}).get("set", {}).get("auto", AUTO_APPROVE)
 
 
 def units(text):
@@ -283,7 +283,7 @@ def show_status(chat):
     api("getMe", {})
     ping = round((time.time() - start) * 1000)
     body = (f"🏓 Ping: {ping} ms\n⏱ Chalu: {mins // 1440}d {mins // 60 % 24}h {mins % 60}m\n"
-            f"⚙️ Auto approve (default): {'ON' if auto_on() else 'OFF'}\n\n"
+            f"⚙️ Auto approve wale channel: {sum(auto_on(k) for k, v in cfg['channels'].items() if v.get('active'))}\n\n"
             f"👥 Total users: {len(cfg.get('users', []))}\n"
             f"📥 Aaj ki request: {st.get('today', 0) if st.get('day') == today() else 0}\n"
             f"📊 Total request: {st.get('total', 0)}\n✅ Welcome gaya: {st.get('sent', 0)}\n"
@@ -355,16 +355,16 @@ def show_menu(chat, title="⚙️ Control Panel"):
         if style:
             b["style"] = style
         return b
-    on = auto_on(target.get(chat, "0"))
+    cid = target.get(chat, "0")
     rows = [[btn("💎 Channels", "/channels", "success")],
             [btn("👁 Preview", "/preview", "primary"), btn("📝 Caption", "/setcaption", "primary")],
             [btn("🔘 Buttons", "/setbuttons", "primary"), btn("🖼 Photo/Video", "/setmedia", "primary")],
             [btn("🗑 Media Hatao", "/removemedia", "primary"), btn("♻️ Default Wapas", "/resetchannel", "primary")],
-            [btn(f"⚡ Auto Approve: {'ON' if on else 'OFF'}", "/autoapprove", "primary")],
-            [btn(f"⏱ Auto Delete: {str(load_all().get('autodelete', 0)) + ' min' if load_all().get('autodelete') else 'OFF'}",
-                 "/autodelete", "primary")],
             [btn("📣 Broadcast", "/broadcast", "primary"), btn("📊 Status", "/status", "primary")],
             CANCEL_ROW]
+    if cid != "0":  # auto approve sirf channel chunne par
+        label = f"⚡ Auto Approve: {'ON' if auto_on(cid) else 'OFF'}"
+        rows.insert(-2, [btn(label, "/autoapprove", "primary")])
     api("sendMessage", {"chat_id": chat, "text": card(title, f"👋 Welcome boss!\n📍 Abhi edit ho raha hai: {name_of(target.get(chat, '0'))}\n\n"
                                             "👇 Niche se option chuno"),
                         "reply_markup": {"inline_keyboard": rows}})
@@ -465,6 +465,8 @@ def admin(msg):
         if text == "/preview":
             return send_welcome(chat, cid, cancel_row=True)
         if text == "/autoapprove":
+            if cid == "0":
+                return ask(card("📢 Channel Chuno", "Pehle /channels se koi channel select karo."))
             save(cid, auto=not auto_on(cid))
             return show_menu(chat, "✅ Auto Approve " + ("ON" if auto_on(cid) else "OFF"))
         if text == "/removemedia":
